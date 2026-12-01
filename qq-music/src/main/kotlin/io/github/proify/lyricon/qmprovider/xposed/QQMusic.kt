@@ -9,6 +9,7 @@ package io.github.proify.lyricon.qmprovider.xposed
 import android.app.Application
 import android.media.MediaMetadata
 import android.media.session.PlaybackState
+import android.util.Log
 import com.highcapable.yukihookapi.hook.entity.YukiBaseHooker
 import io.github.proify.lyricon.lyric.model.LyricWord
 import io.github.proify.lyricon.lyric.model.RichLyricLine
@@ -26,11 +27,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -50,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap
 object QQMusic : YukiBaseHooker() {
 
     private const val TAG = "QQMusicProvider"
+    private const val LOG_NAME = "lyricon_debug.log"
 
     private const val MEDIA_SESSION_CLASS = "android.media.session.MediaSession"
 
@@ -59,7 +65,8 @@ object QQMusic : YukiBaseHooker() {
     /** 歌曲类 */
     private const val SONG_INFO_TYPE = "com.tencent.qqmusicplayerprocess.songinfo.SongInfo"
 
-    private const val SEARCH_URL = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+    /** 搜索兜底接口：老的 client_search_cp 已废弃（返回 HTTP 500 空响应），改用 smartbox */
+    private const val SEARCH_URL = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg"
 
     /** 解析结果判为"过期"时的重试间隔与次数 */
     private const val STALE_RETRY_MAX = 6
@@ -81,6 +88,9 @@ object QQMusic : YukiBaseHooker() {
     /** 已经为哪个 key 清过屏 */
     @Volatile private var clearedKey: String? = null
 
+    /** 当前这首的 MEDIA_ID（通常就是数字歌曲 ID，可直接当 songId 用） */
+    @Volatile private var currentMediaId: String? = null
+
     @Volatile private var songTitle: String = ""
     @Volatile private var songArtist: String = ""
     @Volatile private var songDuration: Long = 0L
@@ -98,17 +108,19 @@ object QQMusic : YukiBaseHooker() {
     @Volatile private var songInfoField: Field? = null
 
     override fun onHook() {
+        flog("=== onHook: process=$processName ===")
 
         onAppLifecycle {
             onCreate {
                 hostApplication = this
                 DiskSongCache.initialize(this)
+                flog("app onCreate: dir=${filesDir.absolutePath}")
             }
             onTerminate { scope.cancel() }
         }
 
-        runCatching { hookMediaSession() }
-        runCatching { managerInstance() }
+        runCatching { hookMediaSession() }.onFailure { flog("hookMediaSession failed: $it") }
+        runCatching { managerInstance() }.onFailure { flog("manager lookup failed: $it") }
     }
 
     /* ------------------------------------------------------------------ */
@@ -117,6 +129,7 @@ object QQMusic : YukiBaseHooker() {
 
     private fun hookMediaSession() {
         val cls = MEDIA_SESSION_CLASS.toClass(appClassLoader) ?: run {
+            flog("✗ MediaSession class not found")
             return
         }
         var n = 0
@@ -142,6 +155,7 @@ object QQMusic : YukiBaseHooker() {
                 }
             }
         }
+        flog("hooked MediaSession x$n")
     }
 
     private fun onMetadata(md: MediaMetadata) {
@@ -156,9 +170,12 @@ object QQMusic : YukiBaseHooker() {
         if (key == currentKey) return
         currentKey = key
 
+        currentMediaId = mediaId
+
         songTitle = title
         songArtist = artist
         md.getLong(MediaMetadata.METADATA_KEY_DURATION).takeIf { it > 0 }?.let { songDuration = it }
+        flog("换歌: mediaId=$mediaId title=$title artist=$artist")
 
         clearScreen(key)
         scope.launch { resolveAndPush(key, 0) }
@@ -194,19 +211,40 @@ object QQMusic : YukiBaseHooker() {
         if (key != currentKey) return   // 已经切到别的歌了，本次解析作废
 
         // ① 首选：歌词加载管理器持有的当前歌曲
-        managerSongId()?.let { id ->
-            if (id == pushedId) {
+        // 刚切歌时管理器可能还没就绪（返回 null）：先等待重试几次，别急着落到底层搜索
+        var managerId = managerSongId()
+        var waited = 0
+        while (managerId == null && waited < 5 && key == currentKey) {
+            delay(300L)
+            waited++
+            managerId = managerSongId()
+        }
+        if (managerId != null) {
+            if (managerId == pushedId) {
                 // 管理器还返回上一首 → 过期，稍后重试（不要推！）
                 retryStale(key, attempt) { resolveAndPush(key, it) }
                 return
             }
-            push(id)
+            flog("管理器: songId=$managerId")
+            push(managerId)
+            return
+        }
+
+        // ② 次选：MEDIA_ID 通常就是数字歌曲 ID，直接当 songId 用（不依赖网络接口）
+        val mid = currentMediaId
+        if (mid != null && mid.isNotBlank() && mid.all { it.isDigit() }) {
+            flog("管理器不可用，直接用 mediaId 当 songId: $mid")
+            if (mid != pushedId) {
+                push(mid)
+            }
             return
         }
 
         // ② 兜底：按「歌名 + 歌手」搜索
+        flog("管理器不可用，改用搜索")
         val found = resolveBySearch(songTitle, songArtist)
         if (found == null) {
+            flog("✗ 找不到这首歌: title=$songTitle artist=$songArtist")
             return
         }
         if (found == pushedId) {
@@ -219,8 +257,10 @@ object QQMusic : YukiBaseHooker() {
     /** 解析结果仍是上一首：判过期，退避重试；超过上限就放弃（保持清屏） */
     private suspend fun retryStale(key: String, attempt: Int, again: suspend (Int) -> Unit) {
         if (attempt >= STALE_RETRY_MAX) {
+            flog("解析结果始终是上一首，放弃本次（保持清屏）: key=$key")
             return
         }
+        flog("解析结果仍是上一首，判为过期，重试 ${attempt + 1}/$STALE_RETRY_MAX")
         delay(STALE_RETRY_STEP_MS * (attempt + 1))
         again(attempt + 1)
     }
@@ -247,6 +287,7 @@ object QQMusic : YukiBaseHooker() {
         if (cls == null) {
             if (!managerLookupDone) {
                 managerLookupDone = true
+                flog("✗ 管理器类不存在（已改名？）: $LOAD_MANAGER_CLASS → 走搜索兜底")
             }
             return null
         }
@@ -257,6 +298,7 @@ object QQMusic : YukiBaseHooker() {
             }?.also { it.isAccessible = true }?.get(null)
         }.getOrNull()?.let {
             managerInstance = it
+            flog("✓ 管理器单例（静态字段）: ${cls.name}")
             return it
         }
         // 静态无参方法，返回类型为该类本身（如 U()）
@@ -266,31 +308,37 @@ object QQMusic : YukiBaseHooker() {
             }?.also { it.isAccessible = true }?.invoke(null)
         }.getOrNull()?.let {
             managerInstance = it
+            flog("✓ 管理器单例（静态方法）: ${cls.name}")
             return it
         }
         if (!managerLookupDone) {
             managerLookupDone = true
+            flog("△ 管理器类在，但取不到单例 → 走搜索兜底")
         }
         return null
     }
-
-    private fun resolveBySearch(title: String, artist: String): String? = runCatching {
+private fun resolveBySearch(title: String, artist: String): String? = runCatching {
         if (title.isBlank()) return@runCatching null
+
         val keyword = if (artist.isBlank()) title else "$title $artist"
-        val url = "$SEARCH_URL?w=${URLEncoder.encode(keyword, "UTF-8")}" +
-                "&format=json&p=1&n=5&cr=1&catZhida=1"
+        // smartbox 搜索：data.song.itemlist[{id, mid, name, singer}]
+        val url = "$SEARCH_URL?key=${URLEncoder.encode(keyword, "UTF-8")}&format=json"
         val body = httpGet(url) ?: return@runCatching null
         val list = JSONObject(body).optJSONObject("data")
             ?.optJSONObject("song")
-            ?.optJSONArray("list") ?: return@runCatching null
+            ?.optJSONArray("itemlist") ?: return@runCatching null
         if (list.length() == 0) return@runCatching null
 
         pickBest(title, artist, list)?.let { best ->
-            val id = best.optLong("songid", 0L)
+            val id = best.optLong("id", 0L).takeIf { it > 0 }
+                ?: best.optLong("songid", 0L)
+            val nm = best.optString("name").ifBlank { best.optString("songname") }
+            flog("搜索「$keyword」→ 命中「$nm」/ ${singersOf(best)} (songid=$id)")
             if (id > 0) return@runCatching id.toString()
         }
+        flog("搜索「$keyword」没有足够匹配的结果")
         null
-    }.getOrNull()
+    }.onFailure { flog("resolveBySearch error: $it") }.getOrNull()
 
     private fun pickBest(title: String, artist: String, list: JSONArray): JSONObject? {
         val nt = norm(title)
@@ -299,7 +347,7 @@ object QQMusic : YukiBaseHooker() {
         var bestScore = 0
         for (i in 0 until list.length()) {
             val o = list.optJSONObject(i) ?: continue
-            val name = norm(o.optString("songname"))
+            val name = norm(o.optString("name").ifBlank { o.optString("songname") })
             val singers = norm(singersOf(o))
             var score = 0
             when {
@@ -318,10 +366,13 @@ object QQMusic : YukiBaseHooker() {
     }
 
     private fun singersOf(o: JSONObject): String {
-        val arr = o.optJSONArray("singer") ?: return ""
-        val names = ArrayList<String>(arr.length())
-        for (i in 0 until arr.length()) {
-            arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+        // smartbox：singer 是字符串；旧接口：singer 是对象数组
+        val v = o.opt("singer")
+        if (v is String) return v
+        if (v !is JSONArray) return ""
+        val names = ArrayList<String>(v.length())
+        for (i in 0 until v.length()) {
+            v.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { names.add(it) }
         }
         return names.joinToString("/")
     }
@@ -343,11 +394,12 @@ object QQMusic : YukiBaseHooker() {
             } else {
                 conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
             }
+            if (code !in 200..299) flog("HTTP $code for $urlStr")
             body
         } finally {
             conn.disconnect()
         }
-    }.getOrNull()
+    }.onFailure { flog("httpGet error: $it") }.getOrNull()
 
     /* ------------------------------------------------------------------ */
     /* 推送                                                                */
@@ -358,12 +410,15 @@ object QQMusic : YukiBaseHooker() {
         if (songId == pushedId) return
         // provider 未就绪时**不占用 pushedId** —— 否则这首歌会被去重挡住，一直不出词
         if (!ensureProvider()) {
+            flog("✗ provider 未就绪（不占用 pushedId，等下一次换歌事件重试）")
             return
         }
         pushedId = songId
         pushedKey = currentKey
+        flog("→ 推送 songId=$songId title=$songTitle")
 
         DiskSongCache.get(songId)?.let { cached ->
+            flog("cache hit (trans=${cached.lyrics?.count { !it.translation.isNullOrBlank() } ?: 0}/${cached.lyrics?.size ?: 0})")
             setSong(cached)
             return
         }
@@ -383,6 +438,7 @@ object QQMusic : YukiBaseHooker() {
         scope.launch {
             try {
                 val lines = QrcDownloader.downloadLyrics(songId).parsedLyric.richLyricLines
+                flog("downloaded ${lines.size} lines (trans=${lines.count { !it.translation.isNullOrBlank() }}) for $songId")
                 if (lines.isNotEmpty()) {
                     // 行尾钳制 + 逐字裁剪：消除行间重叠，恢复词幕的 YoYo 切行动画
                     val fixed = clampOverlaps(lines)
@@ -400,6 +456,7 @@ object QQMusic : YukiBaseHooker() {
                     if (songId == pushedId && pushedKey == currentKey) setSong(song)
                 }
             } catch (e: Exception) {
+                flog("✗ download failed for $songId: $e")
             } finally {
                 downloading.remove(songId)
             }
@@ -421,8 +478,9 @@ object QQMusic : YukiBaseHooker() {
                     register()
                     player.setDisplayTranslation(true)
                 }
+                flog("provider registered")
                 true
-            }.getOrDefault(false)
+            }.onFailure { flog("✗ initProvider failed: $it") }.getOrDefault(false)
         }
     }
 
@@ -452,6 +510,7 @@ object QQMusic : YukiBaseHooker() {
         // 乱序时 nextBegin 可能小于 cur.begin，会把一条正常行钳成 1ms。先按时间排。
         val sorted = lines.sortedBy { it.begin }
 
+        var clamped = 0
         val out = ArrayList<RichLyricLine>(sorted.size)
         for (i in sorted.indices) {
             val cur = sorted[i]
@@ -461,11 +520,13 @@ object QQMusic : YukiBaseHooker() {
                 val newEnd = (nextBegin - 1).coerceAtLeast(cur.begin + 1)
                 if (newEnd < cur.end) {
                     out.add(cur.copy(end = newEnd, duration = (newEnd - cur.begin).coerceAtLeast(1)))
+                    clamped++
                     continue
                 }
             }
             out.add(cur)
         }
+        if (clamped > 0) flog("行尾钳制: $clamped 行（消除行间重叠，恢复切行动画）")
         return out
     }
 
@@ -479,6 +540,7 @@ object QQMusic : YukiBaseHooker() {
      * 只裁逐字时间，窗口本身不动：这一行什么时候出现、什么时候切走都不变。
      */
     private fun fitWordsToWindow(lines: List<RichLyricLine>): List<RichLyricLine> {
+        var clamped = 0
         val out = lines.map { line ->
             val words = line.words
             if (words.isNullOrEmpty()) return@map line
@@ -489,8 +551,10 @@ object QQMusic : YukiBaseHooker() {
                 if (b == w.begin && e == w.end) w
                 else LyricWord(text = w.text, begin = b, end = e, duration = e - b)
             }
+            clamped++
             line.copy(words = kept.ifEmpty { null })
         }
+        if (clamped > 0) flog("逐字裁剪: $clamped 行")
         return out
     }
 
@@ -502,6 +566,25 @@ object QQMusic : YukiBaseHooker() {
     /* 日志 / 工具                                                          */
     /* ------------------------------------------------------------------ */
 
+    private fun flog(msg: String) {
+        // 正式版不带日志（release 里 BuildConfig.DEBUG = false，这段整个不会执行）；
+        // 排查用的 debug 版照常写文件。
+        if (!BuildConfig.DEBUG) return
+        Log.i(TAG, msg)
+        val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())} [$processName] $msg\n"
+        LOG_PATHS.forEach { path ->
+            runCatching {
+                val f = File(path)
+                f.parentFile?.mkdirs()
+                f.appendText(line)
+            }
+        }
+    }
+
     private val NORM_REGEX = Regex("[\\s\\p{Punct}·・（）()【】\\[\\]《》～~、，。！？：；“”‘’—–]")
 
+    private val LOG_PATHS = arrayOf(
+        "/data/data/com.tencent.qqmusic/files/$LOG_NAME",
+        "/sdcard/Android/data/com.tencent.qqmusic/files/$LOG_NAME"
+    )
 }

@@ -27,7 +27,7 @@ object DiskSongCache {
     private const val TAG = "DiskSongCache"
 
     /** 缓存格式版本：改动缓存写入逻辑时升这个号，老缓存会在初始化时被整目录清空一次 */
-    private const val CACHE_VERSION = 2
+    private const val CACHE_VERSION = 3
     private const val VERSION_FILE = "cache_version"
 
     private lateinit var cacheRootDir: File

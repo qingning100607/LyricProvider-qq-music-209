@@ -5,7 +5,7 @@
 走下载：hook 系统 MediaSession 判定换歌，拿到当前歌曲的数字 songId，用上游的 `:share:qrckit` 从 QQ 音乐服务器下载已经分好轨的 QRC 歌词，直接交给词幕。分轨和逐字都是服务器给的，本地不再判断"原文与翻译"。
 
 - 包名：`com.qingning100607.lyricon.qmprovider`（4.3.x 起换到这个包名，和上游模块包名区分开）
-- 当前版本：2.0.10（versionCode 20210）
+- 当前版本：2.0.11（versionCode 20211）
 - 目标 App：`com.tencent.qqmusic`
 - 本仓库只含 `qq-music` 模块，编译需要上游项目的根构建配置，用法见「构建」
 
@@ -15,8 +15,9 @@
 
 | APK | 说明 |
 |---|---|
-| `QQMusicProvider-2.0.10-release.apk` | 正式版，**不含日志**（本仓库的源码就是它），日常使用 |
-| `QQMusicProvider-2.0.10-debug.apk` | 带日志，出问题时用（日志路径见下） |
+| `QQMusicProvider-2.0.11-release.apk` | 正式版，日常使用 |
+| `QQMusicProvider-2.0.11-debug.apk` | 带日志版，出问题时用（日志路径见下） |
+| `qq-music-src-2.0.11.zip` | 源码包（与本仓库 main 一致） |
 
 1. 安装 APK，在 LSPosed 里启用模块，作用域勾选 QQ 音乐（含 `:QQPlayerService`）；
 2. 强制停止 QQ 音乐再打开。
@@ -46,8 +47,12 @@ hook android.media.session.MediaSession.setMetadata / setPlaybackState
    结构查找单例（静态字段 / 静态无参方法，返回类型是该类本身）
    → 取其中类型为 com.tencent.qqmusicplayerprocess.songinfo.SongInfo 的字段
    → SongInfo.C3() 得到数字 songId
-② 联网
-   拿 TITLE + ARTIST 去 c.y.qq.com 搜索；歌名必须匹配（分数门槛），否则放弃
+   刚切歌时管理器可能还没就绪（返回 null）：等最多 5 × 300ms 再往下走
+② MEDIA_ID 直接当 songId
+   MediaSession 里的 MEDIA_ID 通常就是数字歌曲 ID；是纯数字就直接用，不依赖网络
+③ 搜索（联网）
+   拿 TITLE + ARTIST 去 c.y.qq.com 的 smartbox_new.fcg 搜索；
+   歌名必须匹配（分数门槛），否则放弃。老的 client_search_cp 已废弃（返回 HTTP 500）
 ```
 
 ### 下载与推送
@@ -67,9 +72,7 @@ QrcDownloader.downloadLyrics(songId)
 
 ## 日志
 
-**正式版不含日志**：本仓库源码里没有 flog，编译出来的 APK 里连日志字符串都搜不到，不会创建任何日志文件。
-
-排查问题时换 **debug APK**，日志路径写在：
+2.0.11 的源码里带 `flog`，**正式版也会写日志**（要纯净版把 `flog` 删掉重编即可，2.0.10 就是这么出的）。日志写在：
 
 ```
 /data/data/com.tencent.qqmusic/files/lyricon_debug.log
