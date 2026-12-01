@@ -15,7 +15,7 @@
 
 | APK | 说明 |
 |---|---|
-| `QQMusicProvider-2.0.11-release.apk` | 正式版，日常使用 |
+| `QQMusicProvider-2.0.11-release.apk` | 正式版，**不含日志**（本仓库源码就是它），日常使用 |
 | `QQMusicProvider-2.0.11-debug.apk` | 带日志版，出问题时用（日志路径见下） |
 | `qq-music-src-2.0.11.zip` | 源码包（与本仓库 main 一致） |
 
@@ -72,7 +72,8 @@ QrcDownloader.downloadLyrics(songId)
 
 ## 日志
 
-2.0.11 的源码里带 `flog`，**正式版也会写日志**（要纯净版把 `flog` 删掉重编即可，2.0.10 就是这么出的）。日志写在：
+**正式版不含日志**：本仓库源码里没有 `flog`，编译出来的 APK 里连日志字符串都搜不到，不会创建任何日志文件。
+排查问题时换 **debug APK**，日志写在：
 
 ```
 /data/data/com.tencent.qqmusic/files/lyricon_debug.log
